@@ -35,6 +35,16 @@ CREATE TABLE IF NOT EXISTS answers (
     correct INTEGER NOT NULL,
     answered_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chunks (
+    id INTEGER PRIMARY KEY,
+    file TEXT NOT NULL,
+    page INTEGER NOT NULL,
+    position INTEGER NOT NULL,      -- order of the chunk on its page
+    text TEXT NOT NULL,
+    model TEXT NOT NULL,            -- embedding model that made the vector
+    embedding BLOB NOT NULL,        -- unit-length float32 vector
+    UNIQUE (file, page, position)
+);
 """
 
 

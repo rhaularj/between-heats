@@ -33,7 +33,13 @@ def ingest(pdf_path: str | Path, conn) -> tuple[int, list[int]]:
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("Usage: python ingest.py <notes.pdf>")
-    stored, low_text = ingest(sys.argv[1], db.connect())
+    conn = db.connect()
+    stored, low_text = ingest(sys.argv[1], conn)
     print(f"Stored {stored} pages.")
     if low_text:
         print(f"Skipped pages with little text (handwritten or scanned?): {low_text}")
+    try:
+        import rag
+        print(f"Indexed {rag.build_index(conn)} passages for /ask.")
+    except Exception as exc:  # the question bank still works without the /ask index
+        print(f"Didn't index passages for /ask ({exc}). Run python rag.py once your key is set.")

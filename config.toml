@@ -16,6 +16,17 @@ writer  = ["nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-super-vl-12
 checker = ["nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3.5-super-vl-120b-a12b",
            "moonshotai/kimi-k3.1-pro"]
 
+# /ask answers: the fast model first, Ultra as backup. The checker list above verifies them.
+answerer = ["nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3-ultra-550b-a55b"]
+
+[rag]
+# Retrieval for /ask: notes are split into small passages and embedded once.
+embed_model = "nvidia/nemotron-3.5-embed-1b"   # free endpoint, 2048 dims, ~0.5 s per call
+chunk_words = 90              # target passage length
+overlap_sentences = 1         # last sentence of a passage starts the next one
+top_k = 3                     # passages given to the answer model
+min_score = 0.25              # cosine similarity; below this the notes don't cover the question
+
 [generate.parallel]
 workers = 5                   # page pairs processed at the same time
 
