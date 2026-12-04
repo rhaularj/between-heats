@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 import db
@@ -106,9 +107,17 @@ async def advance_replay(chat_id: int, chat_data: dict, bot) -> None:
         await bot.send_message(chat_id, "Replay finished. That was Chloe's whole weekend. /weak shows the weak spots.")
 
 
+async def ack(cq) -> None:
+    """Acknowledge a button tap. Telegram rejects late acknowledgements; that must not drop the answer."""
+    try:
+        await cq.answer()
+    except BadRequest as exc:
+        print(f"Late button acknowledgement ignored: {exc}", flush=True)
+
+
 async def on_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     cq = update.callback_query
-    await cq.answer()
+    await ack(cq)
     _, qid, choice = cq.data.split(":")
     queue = context.chat_data.get("queue", [])
     if not queue or queue[0]["ids"][queue[0]["pos"]] != int(qid):
@@ -137,7 +146,7 @@ async def on_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_explain(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """After a wrong answer: explain the right one using the notes around it."""
     cq = update.callback_query
-    await cq.answer()
+    await ack(cq)
     row = CONN.execute("SELECT * FROM questions WHERE id = ?", (int(cq.data.split(":")[1]),)).fetchone()
     if row is None:
         return
@@ -204,9 +213,10 @@ def main() -> None:
     app.add_handler(CommandHandler("now", cmd_now))
     app.add_handler(CommandHandler("weak", cmd_weak))
     app.add_handler(CommandHandler("replay", cmd_replay))
-    app.add_handler(CommandHandler("ask", cmd_ask))
+    # /ask and Explain take ~10 s; block=False keeps answer taps from waiting behind them.
+    app.add_handler(CommandHandler("ask", cmd_ask, block=False))
     app.add_handler(CallbackQueryHandler(on_answer, pattern=r"^a:"))
-    app.add_handler(CallbackQueryHandler(on_explain, pattern=r"^x:"))
+    app.add_handler(CallbackQueryHandler(on_explain, pattern=r"^x:", block=False))
 
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     if chat_id:

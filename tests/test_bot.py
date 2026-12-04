@@ -170,3 +170,34 @@ def test_answer_question_reports_errors_instead_of_crashing(monkeypatch):
     real_connect = db.connect
     monkeypatch.setattr(bot.db, "connect", lambda: real_connect(":memory:"))
     assert "indexed" in bot.answer_question("anything")
+
+
+def test_late_tap_acknowledgement_still_records_the_answer(monkeypatch):
+    from telegram.error import BadRequest
+    conn = db.connect(":memory:")
+    conn.execute("INSERT INTO questions (file, page, topic, question, options, answer_index, explanation, quote,"
+                 " status) VALUES ('n.pdf', 1, 't', 'Q?', ?, 0, 'x', 'q', 'passed')", (json.dumps(list("abcd")),))
+    monkeypatch.setattr(bot, "CONN", conn)
+    fb, chat_data = FakeBot(), {}
+    asyncio.run(bot.deliver(CHAT, chat_data, fb, T, "Bus"))
+
+    async def too_old():
+        raise BadRequest("Query is too old and response timeout expired or query id is invalid")
+    edits = []
+
+    async def edit(text, reply_markup=None):
+        edits.append(text)
+    cq = SimpleNamespace(data="a:1:0", answer=too_old, edit_message_text=edit,
+                         message=SimpleNamespace(text=fb.sent[-1].text))
+    update = SimpleNamespace(callback_query=cq, effective_chat=SimpleNamespace(id=CHAT))
+    asyncio.run(bot.on_answer(update, SimpleNamespace(chat_data=chat_data, bot=fb)))
+    assert "Correct!" in edits[0]
+    assert conn.execute("SELECT COUNT(*) FROM answers").fetchone()[0] == 1
+
+
+def test_slow_handlers_do_not_block_answer_taps():
+    import inspect
+    src = inspect.getsource(bot.main)  # main() starts Telegram, so check how it registers handlers
+    assert 'CommandHandler("ask", cmd_ask, block=False)' in src
+    assert 'CallbackQueryHandler(on_explain, pattern=r"^x:", block=False)' in src
+    assert 'CallbackQueryHandler(on_answer, pattern=r"^a:"))' in src  # answers stay in order
