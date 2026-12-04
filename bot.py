@@ -5,12 +5,14 @@ Commands:
   /now     send a set right away
   /weak    show your weak spots
   /replay  play Chloe's Oct 23-26 weekend on a fake clock; each gap starts when you finish a set
+  /ask     ask a question; the answer comes only from your notes, with page numbers
 
 Real gaps from the calendar are scheduled automatically when TELEGRAM_CHAT_ID is set
 (only send times still in the future).
 
 Usage: python bot.py
 """
+import asyncio
 import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -20,6 +22,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 import db
+import rag
 import study
 from replay import timeline
 
@@ -74,6 +77,18 @@ def log(chat_id: int, message: str) -> None:
     print(f"{datetime.now():%H:%M:%S} chat {chat_id}: {message}", flush=True)
 
 
+def answer_question(question: str) -> str:
+    """Answer from the notes (runs in a worker thread, so it opens its own connection)."""
+    conn = db.connect()
+    try:
+        return rag.format_answer(rag.answer(conn, question, CFG))
+    except Exception as exc:  # no index yet, no key, embeddings down
+        print(f"/ask failed: {exc}", flush=True)
+        return f"I can't search your notes right now ({exc})."
+    finally:
+        conn.close()
+
+
 async def advance_replay(chat_id: int, chat_data: dict, bot) -> None:
     """Play the next replay event. Weak-spot lists go straight out; a set waits until it is finished."""
     events = chat_data.get("replay")
@@ -103,8 +118,10 @@ async def on_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     s["right"] += correct
     chat_id = update.effective_chat.id
     log(chat_id, f"answer q{qid}: {'right' if correct else 'wrong'}")
+    explain = None if correct else InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Explain with my notes", callback_data=f"x:{qid}")]])
     await cq.edit_message_text(f"{cq.message.text}\n\nYou chose {'ABCD'[int(choice)]}. "
-                               + study.feedback_text(correct, q))
+                               + study.feedback_text(correct, q), reply_markup=explain)
     s["pos"] += 1
     if s["pos"] == len(s["ids"]):
         queue.pop(0)
@@ -117,11 +134,36 @@ async def on_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_current(chat_id, context.chat_data, context.bot)
 
 
+async def on_explain(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """After a wrong answer: explain the right one using the notes around it."""
+    cq = update.callback_query
+    await cq.answer()
+    row = CONN.execute("SELECT * FROM questions WHERE id = ?", (int(cq.data.split(":")[1]),)).fetchone()
+    if row is None:
+        return
+    q = study._to_question(row)
+    chat_id = update.effective_chat.id
+    log(chat_id, f"explain q{q.id}")
+    reply = await asyncio.to_thread(answer_question, f"{q.text} Why is the answer: {q.options[q.answer_index]}?")
+    await context.bot.send_message(chat_id, f"Q: {q.text}\n\n{reply}")
+
+
+async def cmd_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    question = " ".join(context.args or []).strip()
+    if not question:
+        await update.message.reply_text("Ask about your notes, e.g. /ask what does hyperkalemia do to the ECG?")
+        return
+    log(update.effective_chat.id, f"ask: {question}")
+    await update.message.reply_text("Checking your notes...")
+    await update.message.reply_text(await asyncio.to_thread(answer_question, question))
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Between Heats is ready.\nYour chat id is {update.effective_chat.id} "
         "(put it in .env as TELEGRAM_CHAT_ID).\n\n/now: a set right away\n/weak: weak spots\n"
-        "/replay: play the Oct 23-26 weekend at your own pace")
+        "/replay: play the Oct 23-26 weekend at your own pace\n"
+        "/ask <question>: answer from your notes, with page numbers")
 
 
 async def cmd_now(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -162,7 +204,9 @@ def main() -> None:
     app.add_handler(CommandHandler("now", cmd_now))
     app.add_handler(CommandHandler("weak", cmd_weak))
     app.add_handler(CommandHandler("replay", cmd_replay))
+    app.add_handler(CommandHandler("ask", cmd_ask))
     app.add_handler(CallbackQueryHandler(on_answer, pattern=r"^a:"))
+    app.add_handler(CallbackQueryHandler(on_explain, pattern=r"^x:"))
 
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     if chat_id:
