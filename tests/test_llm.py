@@ -67,6 +67,38 @@ def test_bad_key_fails_fast(tmp_path, monkeypatch, env):
     assert calls == ["a"]
 
 
+def test_embed_batches_and_caches_each_text(tmp_path, monkeypatch, env):
+    calls = []
+
+    def post(url, headers, json, timeout):
+        calls.append(json)
+        assert url.endswith("/embeddings") and json["model"] == CFG["rag"]["embed_model"]
+        data = [{"index": i, "embedding": [float(len(t)), 1.0]} for i, t in enumerate(json["input"])]
+        return FakeResponse(200, {"data": data})
+
+    monkeypatch.setattr(llm, "EMBED_BATCH", 2)
+    monkeypatch.setattr(llm.requests, "post", post)
+    texts = ["a", "bb", "ccc"]
+    assert llm.embed(texts, "passage", CFG, cache_dir=tmp_path) == [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0]]
+    assert [c["input"] for c in calls] == [["a", "bb"], ["ccc"]]
+    assert calls[0]["input_type"] == "passage"
+
+    # Cached texts are not sent again; only the new one is.
+    assert llm.embed(["bb", "dddd"], "passage", CFG, cache_dir=tmp_path) == [[2.0, 1.0], [4.0, 1.0]]
+    assert calls[-1]["input"] == ["dddd"]
+    # A query is embedded separately from a passage with the same text.
+    llm.embed(["a"], "query", CFG, cache_dir=tmp_path)
+    assert calls[-1]["input_type"] == "query"
+
+
+def test_embed_bad_request_fails_fast(tmp_path, monkeypatch, env):
+    calls = []
+    monkeypatch.setattr(llm.requests, "post", fake_post([FakeResponse(404, {"error": "no model"})], calls))
+    with pytest.raises(llm.LLMError, match="404"):
+        llm.embed(["a"], "query", CFG, cache_dir=tmp_path)
+    assert len(calls) == 1
+
+
 def test_parse_json_strips_code_fences():
     assert llm.parse_json('```json\n{"a": 1}\n```') == {"a": 1}
     assert llm.parse_json('Sure! {"a": [1, 2]} hope that helps') == {"a": [1, 2]}

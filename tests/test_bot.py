@@ -19,14 +19,16 @@ class FakeBot:
         self.sent.append(SimpleNamespace(text=text, markup=reply_markup))
 
 
-def tap(fake_bot, chat_data, data):
+def tap(fake_bot, chat_data, data, markups=None):
     edits = []
+    markups = [] if markups is None else markups
 
     async def answer():
         pass
 
-    async def edit(text):
+    async def edit(text, reply_markup=None):
         edits.append(text)
+        markups.append(reply_markup)
 
     cq = SimpleNamespace(data=data, answer=answer, edit_message_text=edit,
                          message=SimpleNamespace(text=fake_bot.sent[-1].text))
@@ -103,3 +105,99 @@ def test_stale_button_is_ignored(monkeypatch):
     tap(fb, chat_data, "a:1:0")
     assert tap(fb, chat_data, "a:1:0") == []  # same button again: nothing recorded
     assert conn.execute("SELECT COUNT(*) FROM answers").fetchone()[0] == 1
+
+
+def test_wrong_answer_offers_explain_button(monkeypatch):
+    conn = db.connect(":memory:")
+    for text in ("Q?", "R?"):
+        conn.execute("INSERT INTO questions (file, page, topic, question, options, answer_index, explanation,"
+                     " quote, status) VALUES ('n.pdf', 1, 't', ?, ?, 0, 'x', 'q', 'passed')",
+                     (text, json.dumps(["a", "b", "c", "d"])))
+    monkeypatch.setattr(bot, "CONN", conn)
+    asked = []
+    monkeypatch.setattr(bot, "answer_question", lambda q: asked.append(q) or "From your notes, page 1.")
+    fb, chat_data = FakeBot(), {}
+    asyncio.run(bot.deliver(CHAT, chat_data, fb, T, "Bus"))
+
+    markups = []
+    s = chat_data["queue"][0]
+    first = s["ids"][0]
+    tap(fb, chat_data, f"a:{first}:1", markups)  # wrong
+    button = markups[0].inline_keyboard[0][0]
+    assert button.text == "Explain with my notes" and button.callback_data == f"x:{first}"
+    tap(fb, chat_data, f"a:{s['ids'][1]}:0", markups)  # right: no button
+    assert markups[1] is None
+
+    async def answer():
+        pass
+    update = SimpleNamespace(callback_query=SimpleNamespace(data=button.callback_data, answer=answer),
+                             effective_chat=SimpleNamespace(id=CHAT))
+    asyncio.run(bot.on_explain(update, SimpleNamespace(chat_data=chat_data, bot=fb)))
+    question = conn.execute("SELECT question FROM questions WHERE id = ?", (first,)).fetchone()[0]
+    assert asked == [f"{question} Why is the answer: a?"]
+    assert fb.sent[-1].text == f"Q: {question}\n\nFrom your notes, page 1."
+
+
+REPLY = "Peaked T waves.\n\nFrom your notes, page 5."
+
+
+def ask(text_args, monkeypatch, reply=REPLY):
+    asked, replies = [], []
+    monkeypatch.setattr(bot, "answer_question", lambda q: asked.append(q) or reply)
+
+    async def reply_text(text):
+        replies.append(text)
+    update = SimpleNamespace(effective_chat=SimpleNamespace(id=CHAT), message=SimpleNamespace(reply_text=reply_text))
+    asyncio.run(bot.cmd_ask(update, SimpleNamespace(args=text_args, chat_data={}, bot=FakeBot())))
+    return asked, replies
+
+
+def test_ask_command(monkeypatch):
+    asked, replies = ask(["what", "does", "hyperkalemia", "do?"], monkeypatch)
+    assert asked == ["what does hyperkalemia do?"]
+    assert replies == ["Checking your notes...", REPLY]
+
+
+def test_ask_without_a_question_shows_usage(monkeypatch):
+    asked, replies = ask([], monkeypatch)
+    assert asked == [] and "/ask" in replies[0]
+
+
+def test_answer_question_reports_errors_instead_of_crashing(monkeypatch):
+    def broken(conn, question, cfg):
+        raise RuntimeError("The notes aren't indexed yet. Run: python rag.py")
+    monkeypatch.setattr(bot.rag, "answer", broken)
+    real_connect = db.connect
+    monkeypatch.setattr(bot.db, "connect", lambda: real_connect(":memory:"))
+    assert "indexed" in bot.answer_question("anything")
+
+
+def test_late_tap_acknowledgement_still_records_the_answer(monkeypatch):
+    from telegram.error import BadRequest
+    conn = db.connect(":memory:")
+    conn.execute("INSERT INTO questions (file, page, topic, question, options, answer_index, explanation, quote,"
+                 " status) VALUES ('n.pdf', 1, 't', 'Q?', ?, 0, 'x', 'q', 'passed')", (json.dumps(list("abcd")),))
+    monkeypatch.setattr(bot, "CONN", conn)
+    fb, chat_data = FakeBot(), {}
+    asyncio.run(bot.deliver(CHAT, chat_data, fb, T, "Bus"))
+
+    async def too_old():
+        raise BadRequest("Query is too old and response timeout expired or query id is invalid")
+    edits = []
+
+    async def edit(text, reply_markup=None):
+        edits.append(text)
+    cq = SimpleNamespace(data="a:1:0", answer=too_old, edit_message_text=edit,
+                         message=SimpleNamespace(text=fb.sent[-1].text))
+    update = SimpleNamespace(callback_query=cq, effective_chat=SimpleNamespace(id=CHAT))
+    asyncio.run(bot.on_answer(update, SimpleNamespace(chat_data=chat_data, bot=fb)))
+    assert "Correct!" in edits[0]
+    assert conn.execute("SELECT COUNT(*) FROM answers").fetchone()[0] == 1
+
+
+def test_slow_handlers_do_not_block_answer_taps():
+    import inspect
+    src = inspect.getsource(bot.main)  # main() starts Telegram, so check how it registers handlers
+    assert 'CommandHandler("ask", cmd_ask, block=False)' in src
+    assert 'CallbackQueryHandler(on_explain, pattern=r"^x:", block=False)' in src
+    assert 'CallbackQueryHandler(on_answer, pattern=r"^a:"))' in src  # answers stay in order
