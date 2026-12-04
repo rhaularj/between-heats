@@ -3,6 +3,7 @@
   python eval.py sends    # check 1 + 3: audit the replay log against the calendar, and the repeat loop
   python eval.py review   # check 2: export 20 random checked questions for a manual review
   python eval.py score    # check 2: score the filled-in review sheet (target: at least 95% grounded)
+  python eval.py retrieval  # /ask: does retrieval find the right page, and turn away off-topic questions?
 
 Check 4 ($0 spent): every model used is a free build.nvidia.com endpoint.
 """
@@ -19,6 +20,7 @@ from replay import LOG_PATH
 
 OUT = db.ROOT / "eval" / "out"
 REVIEW_PATH = OUT / "review_sheet.csv"
+RETRIEVAL_SET = db.ROOT / "eval" / "retrieval_set.csv"
 
 
 def audit_sends(cfg: dict, conn) -> bool:
@@ -95,6 +97,48 @@ def score_review(path=None) -> bool:
     return pct >= 95
 
 
+def eval_retrieval(conn, cfg: dict, path=RETRIEVAL_SET, retrieve=None) -> bool:
+    """Hand-labelled questions: on-topic ones must find their page in the top passages;
+    off-topic ones (blank expected_page) must score below min_score so /ask turns them away."""
+    import rag
+    retrieve = retrieve or rag.retrieve
+    with open(path, encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    min_score = cfg["rag"]["min_score"]
+    hit1 = hit_k = refused_on_topic = 0
+    rr, on_topic, off_topic, wrongly_answered, misses = 0.0, 0, 0, [], []
+    for r in rows:
+        hits = retrieve(conn, r["question"], cfg)
+        best = hits[0].score if hits else 0.0
+        if not r["expected_page"].strip():
+            off_topic += 1
+            if best >= min_score:
+                wrongly_answered.append(f"{r['question']} (score {best:.2f})")
+            continue
+        on_topic += 1
+        pages = [h.page for h in hits]
+        expected = int(r["expected_page"])
+        if expected in pages:
+            rank = pages.index(expected) + 1
+            hit1 += rank == 1
+            hit_k += 1
+            rr += 1 / rank
+        else:
+            misses.append(f"{r['question']} (expected page {expected}, got {pages})")
+        refused_on_topic += best < min_score
+    k = cfg["rag"]["top_k"]
+    print(f"/ask retrieval: {on_topic} on-topic and {off_topic} off-topic questions")
+    print(f"  hit@1 {hit1}/{on_topic} = {100 * hit1 / on_topic:.0f}%, hit@{k} {hit_k}/{on_topic} = "
+          f"{100 * hit_k / on_topic:.0f}%, MRR {rr / on_topic:.2f}")
+    print(f"  on-topic questions turned away (score below {min_score}): {refused_on_topic}")
+    print(f"  off-topic questions turned away: {off_topic - len(wrongly_answered)}/{off_topic}")
+    for m in misses + wrongly_answered:
+        print("  - " + m)
+    ok = hit_k / on_topic >= 0.9 and not wrongly_answered and refused_on_topic == 0
+    print("PASS" if ok else "FAIL")
+    return ok
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "sends":
@@ -103,5 +147,7 @@ if __name__ == "__main__":
         export_review(db.connect())
     elif cmd == "score":
         score_review()
+    elif cmd == "retrieval":
+        eval_retrieval(db.connect(), db.load_config())
     else:
         raise SystemExit(__doc__)
