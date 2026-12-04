@@ -8,15 +8,16 @@ import db
 import rag
 
 CFG = db.load_config()
+STOPWORDS = {"the", "and", "what", "does", "how", "who", "can", "with", "into", "such"}
 
 
 def fake_embed(texts, input_type, cfg=None):
-    """Bag of words hashed into 256 slots: similar wording gives similar vectors."""
+    """Bag of words hashed into 4096 slots: similar wording gives similar vectors."""
     vectors = []
     for t in texts:
-        v = [0.0] * 256
-        for w in re.findall(r"[a-z]{3,}", t.lower()):
-            v[zlib.crc32(w.encode()) % 256] += 1
+        v = [0.0] * 4096
+        for w in set(re.findall(r"[a-z]{3,}", t.lower())) - STOPWORDS:
+            v[zlib.crc32(w.encode()) % 4096] += 1
         vectors.append(v)
     return vectors
 
@@ -77,3 +78,67 @@ def test_retrieve_needs_an_index_from_the_same_model():
     other = {**CFG, "rag": {**CFG["rag"], "embed_model": "another/model"}}
     with pytest.raises(RuntimeError, match="different embedding model"):
         rag.retrieve(conn, "anything", other, embed=fake_embed)
+
+
+def fake_chat(answer_reply, check_reply='{"supported": true, "reason": "ok"}'):
+    calls = []
+
+    def chat(models, prompt, system=None, cfg=None):
+        calls.append((models, prompt))
+        if models == CFG["models"]["answerer"]:
+            if isinstance(answer_reply, Exception):
+                raise answer_reply
+            return answer_reply
+        return check_reply
+    return chat, calls
+
+
+def indexed():
+    conn = notes_db()
+    rag.build_index(conn, CFG, embed=fake_embed)
+    return conn
+
+
+Q = "What ECG change does hyperkalemia cause?"
+
+
+def test_grounded_answer_cites_retrieved_pages():
+    chat, calls = fake_chat('{"found": true, "answer": "Peaked T waves.", "pages": [1, 99]}')
+    result = rag.answer(indexed(), Q, CFG, chat=chat, embed=fake_embed)
+    assert result.status == "answered" and result.pages == [1]  # page 99 wasn't retrieved, so it is dropped
+    assert "[page 1]" in calls[0][1] and calls[1][0] == CFG["models"]["checker"]
+    assert rag.format_answer(result) == "Peaked T waves.\n\nFrom your notes, page 1."
+
+
+def test_off_topic_question_is_refused_without_a_model_call():
+    chat, calls = fake_chat('{"found": true, "answer": "x", "pages": [1]}')
+    result = rag.answer(indexed(), "Who won the swimming relay yesterday afternoon?", CFG, chat=chat, embed=fake_embed)
+    assert result.status == "not_in_notes" and calls == []
+    assert "don't seem to cover" in rag.format_answer(result)
+
+
+def test_model_says_not_found():
+    chat, _ = fake_chat('{"found": false, "answer": "", "pages": []}')
+    assert rag.answer(indexed(), Q, CFG, chat=chat, embed=fake_embed).status == "not_in_notes"
+
+
+def test_checker_rejects_answer_then_passages_are_shown():
+    chat, _ = fake_chat('{"found": true, "answer": "Flat T waves.", "pages": [1]}',
+                        '{"supported": false, "reason": "notes say peaked"}')
+    result = rag.answer(indexed(), Q, CFG, chat=chat, embed=fake_embed)
+    assert result.status == "unverified" and result.text == ""
+    text = rag.format_answer(result)
+    assert "Flat" not in text and "Page 1: Hyperkalemia" in text
+
+
+def test_model_failure_falls_back_to_passages():
+    import llm
+    for reply in (llm.LLMError("all models failed"), "not json at all"):
+        chat, _ = fake_chat(reply)
+        assert rag.answer(indexed(), Q, CFG, chat=chat, embed=fake_embed).status == "unverified"
+
+
+def test_answer_citing_no_retrieved_page_is_not_shown():
+    chat, calls = fake_chat('{"found": true, "answer": "Peaked T waves.", "pages": [42]}')
+    assert rag.answer(indexed(), Q, CFG, chat=chat, embed=fake_embed).status == "unverified"
+    assert len(calls) == 1  # no checker call needed
